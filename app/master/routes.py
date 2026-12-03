@@ -1,8 +1,10 @@
 import base64
 import io
 import secrets
+import socket
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import qrcode
 from flask import Blueprint, abort, current_app, flash, redirect, render_template, request, url_for
@@ -179,7 +181,8 @@ def create_session():
     session_code = _generate_session_code()
 
     # qr_b64 is no longer stored: the lobby builds the QR from the host the master is
-    # actually browsing on (see _join_qr), so it is always reachable from phones.
+    # actually browsing on, rewritten to the LAN IP for loopback (see _join_qr), so it
+    # is always reachable from phones.
     game_session = GameSession(
         session_code=session_code,
         quiz_id=quiz.id,
@@ -267,13 +270,31 @@ def _screen(code: str):
     return redirect(url_for("master.session_screen", code=code))
 
 
+def _lan_ip() -> str | None:
+    """This machine's address on the local network (no packets are sent)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("10.255.255.255", 1))
+            return probe.getsockname()[0]
+    except OSError:
+        return None
+
+
 def _join_qr(session_code: str):
     """Team join URL and its QR code (base64 PNG) for the current request's host.
 
     Built per request rather than stored at creation, so the QR always matches the
     address the master's browser is using (e.g. the laptop's Wi-Fi IP for phones).
+    A loopback host is rewritten to the machine's LAN IP, so the QR stays reachable
+    from phones on the same Wi-Fi even if the master opened the app on localhost.
     """
     join_url = url_for("play.join_form", session_code=session_code, _external=True)
+    parts = urlsplit(join_url)
+    if parts.hostname in {"127.0.0.1", "localhost", "::1"}:
+        lan_ip = _lan_ip()
+        if lan_ip:
+            netloc = f"{lan_ip}:{parts.port}" if parts.port else lan_ip
+            join_url = parts._replace(netloc=netloc).geturl()
     buffer = io.BytesIO()
     qrcode.make(join_url).save(buffer, format="PNG")
     return join_url, base64.b64encode(buffer.getvalue()).decode("ascii")
